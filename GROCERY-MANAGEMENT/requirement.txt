@@ -1,0 +1,6 @@
+#Flask for the web server
+Flask==3.0.3
+#Google SDK for the Gemini API
+google-genai==1.4.0
+#Pillow for basic image handling
+Pillow
