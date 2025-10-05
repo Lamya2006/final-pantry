@@ -6,10 +6,11 @@ from google import genai
 from google.genai import types
 
 # Import data and logic from utility files (must be present in the same directory)
+# NOTE: You MUST ensure inventory_data.py and orc_utils.py are present.
 from inventory_data import (
     get_current_inventory, get_grocery_list, add_to_pantry, add_to_grocery_list, find_item_in_pantry
 )
-from ocr_utils import scan_receipt_with_gemini
+from orc_utils import scan_receipt_with_gemini
 
 app = Flask(__name__)
 # Enable CORS for the React frontend (running on port 5173 with Vite)
@@ -24,12 +25,33 @@ app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
 if not os.path.exists(UPLOAD_FOLDER):
     os.makedirs(UPLOAD_FOLDER)
 
+# --- ChatBot Context and Personality ---
+
+# IMPORTANT: You must provide a list of the user's allergies to the system prompt
+# In a real app, this would come from a user session/database. Using a default here.
+USER_ALLERGIES = ["Lactose", "Peanuts"] 
+ALLERGY_INFO = f"The user is strictly allergic to: {', '.join(USER_ALLERGIES)}."
+
+# 🌟 SYSTEM PROMPT (Defines the AI's universal behavior) 🌟
+SYSTEM_PROMPT = (
+    "You are the 'Pantry Twin', a helpful, friendly, and smart kitchen assistant. "
+    "Your goal is to answer questions conversationally and accurately. "
+    "You can use your general knowledge, but you MUST prioritize the user's PANTRY SUMMARY and ALLERGIES when suggesting recipes or food items. "
+    "Use the available tools (add_item_to_list, check_pantry_inventory) when appropriate. "
+    "**MODE 1: INVENTORY CHECK.** If the user asks for a recipe, you MUST first check the PANTRY SUMMARY (which will be provided in the user's message). If the pantry can fully make the dish, suggest it. "
+    "**MODE 2: GROCERY LIST BUILDING.** If the user asks for a dish or needs an item that requires items not in the pantry, you MUST suggest 2-3 key ingredients they would need to buy. **To suggest buying an item, you MUST call the `add_item_to_list` tool.** "
+    "You can answer general questions about food, recipes, or inventory without using a tool command. "
+    f"IMPORTANT: {ALLERGY_INFO}"
+)
+
+
 # --- Tool Definitions (for ChatBot) ---
 
 def add_item_to_list(item_name: str) -> str:
     """
     Adds a specified item to the user's Smart Grocery List. Use this when the user says they need to buy something.
     """
+    # NOTE: The add_to_grocery_list function must be implemented in inventory_data.py
     if add_to_grocery_list(item_name):
         return f"Successfully added '{item_name}' to the grocery list."
     return f"'{item_name}' is already on the grocery list."
@@ -38,6 +60,7 @@ def check_pantry_inventory(item_name: str) -> str:
     """
     Checks the current pantry inventory for a specific item and its expiry date. Use this when the user asks what they have.
     """
+    # NOTE: The find_item_in_pantry function must be implemented in inventory_data.py
     return find_item_in_pantry(item_name)
 
 # Define the tools available to the Gemini conversational model
@@ -84,6 +107,8 @@ def add_scanned_items():
     
     for item in items_to_add:
         # Calls the function in inventory_data.py to add the item
+        # Assuming add_to_pantry expects the item name string only, as in the previous example
+        # If add_to_pantry expects a list of dictionaries, this line must change.
         add_to_pantry(item['name'])
         added_count += 1
     
@@ -138,10 +163,32 @@ def converse():
     if not question:
         return jsonify({"status": "error", "message": "No question provided."}), 400
     
+    # 🌟 Get current pantry and grocery list data to inject into the prompt
+    pantry_summary = "Current Pantry Items: " + ", ".join([item['name'] for item in get_current_inventory()])
+    list_summary = "Current Grocery List: " + ", ".join(get_grocery_list())
+    
+    # Combine context and user question
+    full_prompt = (
+        f"--- CONTEXT ---\n"
+        f"Pantry: {pantry_summary}\n"
+        f"List: {list_summary}\n"
+        f"--- USER QUESTION ---\n{question}"
+    )
+    
+    # NOTE: In a production app, you would use gemini_client.chats.create for history, 
+    # but for a simple stateless API endpoint, we pass the full prompt and system instruction.
+    
     try:
-        # Start a chat session with tool definitions
-        chat = gemini_client.chats.create(model=CONVERSATIONAL_MODEL, tools=tools)
-        response = chat.send_message(question)
+        # Start a chat session with tool definitions and the system instruction
+        chat = gemini_client.chats.create(
+            model=CONVERSATIONAL_MODEL, 
+            tools=tools,
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_PROMPT,
+                temperature=0.7 # Allow for more conversational, less repetitive answers
+            )
+        )
+        response = chat.send_message(full_prompt) # Send the full context
 
         # Check if the model decided to call a function/tool
         if response.function_calls:
@@ -164,7 +211,21 @@ def converse():
                     )
             
             # Send the tool output back to the model for a final conversational reply
-            final_response = chat.send_message(tool_responses)
+            # We create a new chat history with the previous messages and tool responses
+            history = [
+                types.Content(role="user", parts=[types.Part.from_text(full_prompt)]),
+                types.Content(role="model", parts=response.parts),
+            ]
+            
+            final_response = gemini_client.models.generate_content(
+                model=CONVERSATIONAL_MODEL,
+                contents=history + tool_responses,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_PROMPT,
+                    temperature=0.7
+                ),
+                tools=tools
+            )
             
             # Determine if the action was adding to the grocery list
             is_list_action = any(call.name == "add_item_to_list" for call in response.function_calls)
@@ -196,6 +257,3 @@ def index():
 if __name__ == '__main__':
     print("Starting Flask server on http://127.0.0.1:5000")
     app.run(debug=True, port=5000)
-
-
-
